@@ -1,0 +1,49 @@
+LLM Token & Cost Tracking 
+
+Unified Observability Architecture for the AI QA Platform 
+
+Architecture Review Document  ·  Prepared for: Principal Cloud Architect & Lead Senior Software Engineer 
+
+ 
+
+1.  High-Level Concept 
+
+Context.  The NexTAP AI QA Platform operates three specialised AI generation agents — Test Case, Test Data, and Test Scenario — each of which produces structured artefacts by invoking large language models. All three agents already route every LLM call through a single shared gateway, nxt-llm-router (Port 8601). This gateway sits between the agents and the external LLM providers, and it receives the authoritative token counts in every provider response. The foundational infrastructure for observability therefore already exists; what is absent is the completion of the data capture layer within it. 
+
+Core Principle.  Industry practice for LLM observability in a multi-agent system is to instrument the gateway, not the individual agents. Token counts estimated at the agent level are inherently inaccurate and diverge across providers; counts extracted from the provider's response object at the gateway are exact and provider-authoritative. This design mirrors the architectural pattern used by LiteLLM Proxy, Portkey, and OpenRouter internally, but is implemented natively within the existing codebase with no additional infrastructure dependencies and no third-party vendor dependency on the critical path. 
+
+Technology Decision.  Cost calculation is performed using the litellm open-source Python library (MIT License, unrestricted commercial use). It exposes a single utility function, completion_cost(), backed by a continuously maintained price table covering over 100 models across all major providers. This library is used as a calculation utility only — no LiteLLM proxy server is deployed. Storage remains in the existing MongoDB deployment. No Langfuse server, no OpenTelemetry collector, and no Datadog agent is introduced. The implementation is fully self-contained, auditable, and vendor-neutral. 
+
+2.  Implementation Details 
+
+Phase 1 — Router Enrichment:  The per-call MongoDB document written by the gateway is extended with: USD cost (computed from real token counts via the litellm price table), agent identity (which agent originated the call), a request correlation ID for distributed tracing, and call type (chat vs. embedding). Compound indexes are created on the fields used for UI filtering — client ID, timestamp, model, provider, agent name, and status — ensuring query latency remains sub-100 ms at millions of records. 
+
+Phase 2 — Agent Context Propagation:  Each agent's LLM initialisation function is updated to inject three optional metadata fields into the routing payload forwarded to the gateway: agent name, request ID, and scenario ID. This is a minimal, backward-compatible change. Additionally, Test Data Agent and Test Scenario Agent receive a pre-existing stability fix: both currently use the raw LlamaIndex OpenAI client, which raises an exception when given a non-OpenAI model string (e.g. claude-3-5-sonnet). The router-safe client subclass already present in Test Case Agent is propagated to these two agents. 
+
+Phase 3 — Metrics Query API:  Three read-only endpoints are added to the gateway: a summary aggregation endpoint returning total calls, tokens, cost, average latency, and error rate; a paginated invocation log endpoint; and a dimensions endpoint returning distinct model and provider values for frontend filter dropdowns. All responses are scoped by tenant ID. All query parameters are validated via Pydantic schema before reaching the database, eliminating injection attack surface. 
+
+Phase 4 — Embeddings Coverage:  The /v1/embeddings endpoint, used by the knowledge vectorisation service, currently records no metrics. A metrics document is added per embedding call, capturing call type, latency, and token counts where the provider returns them. 
+
+Phase 5 — Frontend Integration:  A single typed API service module is added to the frontend, exposing getMetricsSummary() and getMetricsInvocations() functions that call the new gateway endpoints. The existing "Activity & LLM Metrics" page, currently showing empty state, is connected to these functions. No new UI components are required. 
+
+ 
+
+Security and Compliance 
+
+LLM API keys are never stored in the metrics collection — only provider name and model name are recorded. 
+
+Metrics query endpoints are protected by the existing API key mechanism on the gateway. 
+
+Tenant data isolation is enforced at query-construction level, preventing cross-tenant data access regardless of caller claims. 
+
+No prompt content or response content is persisted — only counts and metadata, aligned with data minimisation principles. 
+
+The litellm library is a pip-installed calculation utility; no outbound call to any LiteLLM-operated service is made at runtime. 
+
+ 
+
+
+
+
+
+
